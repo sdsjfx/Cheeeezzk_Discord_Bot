@@ -15,14 +15,27 @@ from cryptography.fernet import Fernet, InvalidToken
 load_dotenv()
 
 TOKEN = os.getenv("DISCORD_TOKEN")
+if not TOKEN:
+    raise RuntimeError("DISCORD_TOKEN을 .env에 설정해야 합니다.")
+
 BOT_OWNER_ID = os.getenv("BOT_OWNER_ID", "").strip()
 COOKIE_ENCRYPTION_KEY = os.getenv("COOKIE_ENCRYPTION_KEY", "").strip()
 try:
     COOKIE_CIPHER = Fernet(COOKIE_ENCRYPTION_KEY.encode()) if COOKIE_ENCRYPTION_KEY else None
 except ValueError as e:
     raise RuntimeError("COOKIE_ENCRYPTION_KEY가 올바른 Fernet 키가 아닙니다.") from e
-CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", 60))
-CM_CHECK_INTERVAL = int(os.getenv("CM_CHECK_INTERVAL", 300))
+def read_positive_interval(name, default):
+    raw_value = os.getenv(name, str(default))
+    try:
+        value = int(raw_value)
+    except ValueError as e:
+        raise RuntimeError(f"{name}은 양의 정수여야 합니다.") from e
+    if value <= 0:
+        raise RuntimeError(f"{name}은 양의 정수여야 합니다.")
+    return value
+
+CHECK_INTERVAL = read_positive_interval("CHECK_INTERVAL", 60)
+CM_CHECK_INTERVAL = read_positive_interval("CM_CHECK_INTERVAL", 300)
 
 CONFIG_FILE = "config.json"
 STATE_FILE = "state.json"
@@ -275,6 +288,7 @@ state = load_json(STATE_FILE, {
     "last_live_event_id": {},
     "replay_tracking": {},
     "live_replay_links": {},
+    "missing_live_checks": {},
     "community_seen_comments": []
 })
 
@@ -325,7 +339,7 @@ if legacy_cookie_present:
     save_config()
 
 # state.json 누락된 키 자동 생성
-for key in ["last_live", "last_title", "last_category", "last_tags", "last_live_event_id", "replay_tracking", "live_replay_links"]:
+for key in ["last_live", "last_title", "last_category", "last_tags", "last_live_event_id", "replay_tracking", "live_replay_links", "missing_live_checks"]:
     if key not in state or not isinstance(state[key], dict):
         state[key] = {}
 if "community_seen_comments" not in state or not isinstance(state["community_seen_comments"], list):
@@ -701,16 +715,19 @@ async def check_loop():
         )
 
         current_live_ids = set()
+        invalid_live_item = False
 
         for item in live_list:
             if not isinstance(item, dict):
                 print("LIVE ITEM INVALID: 항목이 객체가 아니어서 건너뜀")
+                invalid_live_item = True
                 continue
             channel_id = item.get("channelId")
             channel = item.get("channel")
             following = (channel.get("personalData") or {}).get("following") if isinstance(channel, dict) and isinstance(channel.get("personalData"), dict) else None
             if not channel_id or not isinstance(channel, dict) or not isinstance(following, dict) or "notification" not in following:
                 print("LIVE ITEM INVALID: 필수 필드 누락, 항목 건너뜀")
+                invalid_live_item = True
                 continue
             notification = following.get("notification")
 
@@ -897,9 +914,26 @@ async def check_loop():
         # =========================
         # ⚫ 방송 종료
         # =========================
-        ended_streams = previous_live_ids - current_live_ids
+        missing_live_checks = state["missing_live_checks"]
+        for channel_id in current_live_ids:
+            missing_live_checks.pop(channel_id, None)
+
+        ended_streams = set()
+        if invalid_live_item:
+            print("LIVE END CHECK SKIPPED: 응답 항목이 불완전해 종료 판정을 보류합니다")
+        else:
+            for channel_id in previous_live_ids - current_live_ids:
+                try:
+                    missing_count = int(missing_live_checks.get(channel_id, 0)) + 1
+                except (TypeError, ValueError):
+                    missing_count = 1
+                missing_live_checks[channel_id] = missing_count
+                # 두 번 연속 성공한 조회에서 빠진 경우에만 방송 종료로 처리합니다.
+                if missing_count >= 2:
+                    ended_streams.add(channel_id)
 
         for channel_id in ended_streams:
+            missing_live_checks.pop(channel_id, None)
             # 각 종료 항목을 독립 초기화해 이전 채널의 지역 변수를 재사용하지 않음
             channel_name = "알 수 없음"
             channel_icon = None
@@ -917,15 +951,17 @@ async def check_loop():
                 open_date_str = detail.get("openDate")
                 close_date_str = detail.get("closeDate")
 
-                if open_date_str and close_date_str:
-                    open_ts = to_unix_kst(open_date_str)
-                    close_ts = to_unix_kst(close_date_str)
+                open_ts = to_unix_kst(open_date_str) if open_date_str else None
+                close_ts = to_unix_kst(close_date_str) if close_date_str else None
+                if open_ts is not None and close_ts is not None and close_ts >= open_ts:
                     uptime_seconds = close_ts - open_ts
                     hours, remainder = divmod(uptime_seconds, 3600)
                     minutes, seconds = divmod(remainder, 60)
                     uptime_str = f"{hours}시간 {minutes}분 {seconds}초"
                     value = f"<t:{open_ts}:t> ~ <t:{close_ts}:t>"
                 else:
+                    open_ts = None
+                    close_ts = None
                     uptime_str = "시간 정보 없음"
                     value = "시간 정보 없음"
 
@@ -1224,7 +1260,11 @@ async def help(interaction: discord.Interaction):
 # -------------------------
 
 async def supervise_loop(loop_factory, name):
-    """루프 예외를 기록하고 task가 끝나면 지연 후 재시작합니다."""
+    """루프 예외를 기록하고 지수형 지연 후 재시작합니다."""
+    retry_delay = 5
+    last_failure_at = None
+    loop = asyncio.get_running_loop()
+
     while not client.is_closed():
         try:
             await loop_factory()
@@ -1233,8 +1273,13 @@ async def supervise_loop(loop_factory, name):
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            print(f"{name} 작업 오류, 재시작 예정:", repr(e))
-        await asyncio.sleep(5)
+            now = loop.time()
+            if last_failure_at is None or now - last_failure_at > 300:
+                retry_delay = 5
+            last_failure_at = now
+            print(f"{name} 작업 오류, {retry_delay}초 후 재시작 예정:", repr(e))
+        await asyncio.sleep(retry_delay)
+        retry_delay = min(retry_delay * 2, 60)
 
 
 @client.event
