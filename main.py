@@ -10,10 +10,17 @@ import json
 import os
 import tempfile
 from dotenv import load_dotenv
+from cryptography.fernet import Fernet, InvalidToken
 
 load_dotenv()
 
 TOKEN = os.getenv("DISCORD_TOKEN")
+BOT_OWNER_ID = os.getenv("BOT_OWNER_ID", "").strip()
+COOKIE_ENCRYPTION_KEY = os.getenv("COOKIE_ENCRYPTION_KEY", "").strip()
+try:
+    COOKIE_CIPHER = Fernet(COOKIE_ENCRYPTION_KEY.encode()) if COOKIE_ENCRYPTION_KEY else None
+except ValueError as e:
+    raise RuntimeError("COOKIE_ENCRYPTION_KEY가 올바른 Fernet 키가 아닙니다.") from e
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", 60))
 CM_CHECK_INTERVAL = int(os.getenv("CM_CHECK_INTERVAL", 300))
 
@@ -288,6 +295,35 @@ if not isinstance(config["NID_AUT"], (str, type(None))):
 if not isinstance(config["NID_SES"], (str, type(None))):
     config["NID_SES"] = None
 
+# 저장된 쿠키는 Fernet으로 암호화된 blob에서만 읽고, 과거 평문 설정은 최초 실행 시 암호화해 이전합니다.
+encrypted_cookie = config.pop("cookie_blob", None)
+legacy_cookie_present = bool(config.get("NID_AUT") or config.get("NID_SES"))
+if encrypted_cookie:
+    if COOKIE_CIPHER is None:
+        raise RuntimeError("저장된 쿠키를 읽으려면 .env에 COOKIE_ENCRYPTION_KEY를 설정해야 합니다.")
+    try:
+        saved_cookies = json.loads(COOKIE_CIPHER.decrypt(encrypted_cookie.encode()).decode("utf-8"))
+        config["NID_AUT"] = saved_cookies.get("NID_AUT")
+        config["NID_SES"] = saved_cookies.get("NID_SES")
+    except (InvalidToken, UnicodeDecodeError, json.JSONDecodeError, AttributeError) as e:
+        raise RuntimeError("config.json의 암호화된 쿠키를 읽을 수 없습니다. COOKIE_ENCRYPTION_KEY를 확인하세요.") from e
+
+def save_config():
+    payload = {"notify_channel": config.get("notify_channel"), "cookie_blob": None}
+    nid_aut = config.get("NID_AUT")
+    nid_ses = config.get("NID_SES")
+    if nid_aut or nid_ses:
+        if COOKIE_CIPHER is None:
+            raise RuntimeError("쿠키를 저장하려면 COOKIE_ENCRYPTION_KEY를 설정해야 합니다.")
+        cookie_json = json.dumps({"NID_AUT": nid_aut, "NID_SES": nid_ses}).encode("utf-8")
+        payload["cookie_blob"] = COOKIE_CIPHER.encrypt(cookie_json).decode("ascii")
+    save_json(CONFIG_FILE, payload)
+
+if legacy_cookie_present:
+    if COOKIE_CIPHER is None:
+        raise RuntimeError("기존 평문 쿠키를 안전하게 이전하려면 .env에 COOKIE_ENCRYPTION_KEY를 먼저 설정하세요.")
+    save_config()
+
 # state.json 누락된 키 자동 생성
 for key in ["last_live", "last_title", "last_category", "last_tags", "last_live_event_id", "replay_tracking", "live_replay_links"]:
     if key not in state or not isinstance(state[key], dict):
@@ -332,6 +368,15 @@ class CheeeezzkClient(discord.Client):
 
 client = CheeeezzkClient(intents=intents)
 tree = app_commands.CommandTree(client)
+
+async def require_bot_owner(interaction: discord.Interaction) -> bool:
+    if BOT_OWNER_ID.isdigit() and interaction.user.id == int(BOT_OWNER_ID):
+        return True
+    await interaction.response.send_message(
+        "이 명령어는 설정된 봇 소유자만 사용할 수 있습니다.",
+        ephemeral=True
+    )
+    return False
 
 session = None
 
@@ -1075,16 +1120,26 @@ async def community_loop():
 
 @tree.command(name="채널설정", description="현재 채널로 알림 채널이 설정됩니다.")
 async def setchannel(interaction: discord.Interaction):
+    if not await require_bot_owner(interaction):
+        return
     config["notify_channel"] = interaction.channel_id
-    save_json(CONFIG_FILE, config)
+    save_config()
     await interaction.response.send_message("현재 채널 알림 채널 설정 완료", ephemeral=True)
 
 @tree.command(name="로그인", description="네이버 쿠키값을 입력받아 로그인을 합니다.")
 async def login(interaction: discord.Interaction, nid_aut: str, nid_ses: str):
+    if not await require_bot_owner(interaction):
+        return
+    if COOKIE_CIPHER is None:
+        await interaction.response.send_message(
+            "쿠키 암호화 키가 설정되지 않았습니다. 봇 운영자에게 COOKIE_ENCRYPTION_KEY 설정을 요청하세요.",
+            ephemeral=True
+        )
+        return
     await interaction.response.defer(ephemeral=True)
     config["NID_AUT"] = nid_aut.strip()
     config["NID_SES"] = nid_ses.strip()
-    save_json(CONFIG_FILE, config)
+    save_config()
     await interaction.followup.send(
         "로그인이 완료되었습니다.\n이제부터 팔로우 방송을 확인하여 알림을 보내줍니다.",
         ephemeral=True
@@ -1092,6 +1147,8 @@ async def login(interaction: discord.Interaction, nid_aut: str, nid_ses: str):
 
 @tree.command(name="정보", description="로그인 정보와 현재 디스코드 봇의 버전을 확인합니다.")
 async def info(interaction: discord.Interaction):
+    if not await require_bot_owner(interaction):
+        return
     await interaction.response.defer(ephemeral=True)
 
     # 쿠키가 아예 없는 경우
@@ -1137,9 +1194,11 @@ async def info(interaction: discord.Interaction):
 
 @tree.command(name="로그아웃", description="현재 로그인 되어있는 계정을 로그아웃합니다.")
 async def logout(interaction: discord.Interaction):
+    if not await require_bot_owner(interaction):
+        return
     config["NID_AUT"] = None
     config["NID_SES"] = None
-    save_json(CONFIG_FILE, config)
+    save_config()
     await interaction.response.send_message("로그아웃이 완료되었습니다.\n다시 로그인을 하기 전까지 알림이 전송되지 않습니다.", ephemeral=True)
 
 @tree.command(name="도움말", description="명령어들의 자세한 사용법을 알려줍니다.")
