@@ -29,11 +29,18 @@ V1.0: 기능적인 부분 완성
 **봇 하나당 서버 하나의 단일 서버만을 고려하고 개발**되었으며,  
 봇 하나에 여러개의 서버 사용시에 발생되는 일들은 책임지지 않습니다.
 
-**봇 추가시 서버에 있는 모든 인원이 명령어를 사용할 수 있는 권한이 생기며**,  
-이에 대해 발생되는 일들은 책임지지 않습니다.  
+**로그인, 로그아웃, 채널 설정, 정보 명령은 BOT_OWNER_ID에 지정된 봇 소유자만 사용할 수 있습니다.**  
+BOT_OWNER_ID가 설정되지 않으면 해당 명령은 누구에게도 허용되지 않습니다.
 
-**/login 명령어 사용시에 쿠키값은 config.json에 저장**되며,  
-config.json 노출시에 발생되는 일들은 책임지지 않습니다.
+**네이버 쿠키는 Fernet으로 암호화해 config.json에 저장**되며, 암호화 키는 .env의 COOKIE_ENCRYPTION_KEY에서 읽습니다.  
+.env와 config.json은 Git에서 제외됩니다. 암호화 키를 잃으면 저장된 쿠키를 복구할 수 없습니다.
+
+### 첫 실행 설정
+
+1. .env.example을 복사해 .env를 만들고 DISCORD_TOKEN 및 봇 소유자의 Discord 사용자 ID를 입력합니다.
+2. 암호화 키를 생성해 .env에 넣습니다: `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`
+3. 기존 config.json에 평문 쿠키가 있으면, COOKIE_ENCRYPTION_KEY를 설정한 뒤 봇을 시작해 한 번 암호화 이전을 완료합니다.
+4. 봇 소유자가 /로그인과 /채널설정을 실행합니다.
 
 **Cheeeezzk Discord Bot는 치지직 비공식api를 사용**하며,  
 임의로 CHECK_INTERVAL(default:60)을 줄여서 발생되는 일들은 책임지지 않습니다.  
