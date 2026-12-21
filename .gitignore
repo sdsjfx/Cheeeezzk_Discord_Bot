@@ -1,2 +1,11 @@
 /.env
 /AGENT.md
+/config.json
+/config.json.corrupt
+/.json-*.tmp
+/.migration-backups/
+/state.json
+/state.json.corrupt
+/.venv/
+__pycache__/
+*.py[cod]
