@@ -1,4 +1,4 @@
-version = "Main_V1.3.0"
+version = "Main_V1.3.0.1"
 
 
 import discord
@@ -15,7 +15,7 @@ load_dotenv()
 
 TOKEN = os.getenv("DISCORD_TOKEN")
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", 60))
-CM_CHECK_INTERVAL = int(os.getenv("CM_CHECK_INTERVAL", 300))
+CM_CHECK_INTERVAL = int(os.getenv("CM_CHECK_INTERVAL", 120))
 
 CONFIG_FILE = "config.json"
 STATE_FILE = "state.json"
